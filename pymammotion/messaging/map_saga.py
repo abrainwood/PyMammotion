@@ -50,7 +50,14 @@ class MapFetchSaga(Saga):
 
     name = "map_fetch"
     max_attempts = 3
-    step_timeout = 3.0  # map fetch steps can be slow
+
+    # BLE responses are fast (local radio); cloud responses travel
+    # device -> MQTT broker -> cloud API -> us, adding latency that
+    # a tight timeout can't absorb - causing saga restarts and
+    # incomplete map data.
+    _STEP_TIMEOUT_BLE = 3.0
+    _STEP_TIMEOUT_CLOUD = 15.0
+    step_timeout = _STEP_TIMEOUT_CLOUD  # safe default for unknown callers
 
     def __init__(
         self,
@@ -63,6 +70,7 @@ class MapFetchSaga(Saga):
         get_map: Callable[[], HashList],
         area_names_only: bool = False,
         existing_area_hashes: list[int] | None = None,
+        step_timeout: float = _STEP_TIMEOUT_CLOUD,
     ) -> None:
         """Initialise the saga with device info and transport helpers.
 
@@ -79,7 +87,12 @@ class MapFetchSaga(Saga):
         returns no names (user has never named their areas), fallback names
         "area 1", "area 2", … are generated from these hash IDs so that HA
         always has something to display.
+
+        *step_timeout* sets the per-step timeout in seconds.  Use
+        :meth:`timeout_for_transport` to pick a value based on the
+        active transport.
         """
+        self.step_timeout = step_timeout
         self._device_id = device_id
         self._device_name = device_name
         self._is_luba1 = is_luba1
@@ -91,6 +104,25 @@ class MapFetchSaga(Saga):
 
         # Result — set on success, None until then
         self.result: HashList | None = None
+
+    @classmethod
+    def timeout_for_transport(cls, transport: Any) -> float:
+        """Return an appropriate step_timeout for the given transport.
+
+        BLE is fast (local radio) so uses a tight timeout.  Cloud
+        transports (Aliyun IoT, Mammotion MQTT) add network round-trip
+        latency and need a longer window to avoid premature restarts.
+        """
+        from pymammotion.transport.base import TransportType
+
+        try:
+            tt = transport.transport_type
+        except AttributeError:
+            return cls._STEP_TIMEOUT_CLOUD  # safe default
+
+        if tt == TransportType.BLE:
+            return cls._STEP_TIMEOUT_BLE
+        return cls._STEP_TIMEOUT_CLOUD
 
     async def _run(self, broker: DeviceMessageBroker) -> None:  # noqa: C901
         """Execute all saga steps.  Uses device.map (via get_map) as the source of truth."""

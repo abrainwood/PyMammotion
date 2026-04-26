@@ -1,9 +1,9 @@
-"""Tests for MapFetchSaga — type=26 (VISUAL_OBSTACLE_ZONE) must be stored, not skipped."""
+"""Tests for MapFetchSaga."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock
 
 import betterproto2
 
@@ -301,3 +301,87 @@ async def test_saga_stores_virtual_wall_and_corridor_types() -> None:
     assert virtual_wall_hash not in saga.result.corridor_line
     # Saga should have asked for each hash exactly once.
     assert saga._command_builder.synchronize_hash_data.call_count == 3  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# test 5 — transport-aware timeout selection
+# ---------------------------------------------------------------------------
+
+
+def test_ble_timeout_is_shorter_than_cloud_timeout() -> None:
+    """BLE and cloud timeouts must be meaningfully different values."""
+    assert MapFetchSaga._STEP_TIMEOUT_BLE < MapFetchSaga._STEP_TIMEOUT_CLOUD
+
+
+def test_timeout_for_ble_transport() -> None:
+    """BLE transport gets the short timeout."""
+    from types import SimpleNamespace
+
+    from pymammotion.transport.base import TransportType
+
+    transport = SimpleNamespace(transport_type=TransportType.BLE)
+    assert MapFetchSaga.timeout_for_transport(transport) == MapFetchSaga._STEP_TIMEOUT_BLE
+
+
+def test_timeout_for_cloud_aliyun_transport() -> None:
+    """Aliyun cloud transport gets the long timeout."""
+    from types import SimpleNamespace
+
+    from pymammotion.transport.base import TransportType
+
+    transport = SimpleNamespace(transport_type=TransportType.CLOUD_ALIYUN)
+    assert MapFetchSaga.timeout_for_transport(transport) == MapFetchSaga._STEP_TIMEOUT_CLOUD
+
+
+def test_timeout_for_cloud_mammotion_transport() -> None:
+    """Mammotion cloud transport gets the long timeout."""
+    from types import SimpleNamespace
+
+    from pymammotion.transport.base import TransportType
+
+    transport = SimpleNamespace(transport_type=TransportType.CLOUD_MAMMOTION)
+    assert MapFetchSaga.timeout_for_transport(transport) == MapFetchSaga._STEP_TIMEOUT_CLOUD
+
+
+def test_timeout_missing_transport_type_defaults_to_cloud() -> None:
+    """Transport with no transport_type attribute defaults to cloud timeout."""
+    transport = object()
+    assert MapFetchSaga.timeout_for_transport(transport) == MapFetchSaga._STEP_TIMEOUT_CLOUD
+
+
+def test_timeout_unrecognised_transport_type_defaults_to_cloud() -> None:
+    """Transport with an unrecognised transport_type value defaults to cloud timeout."""
+    from types import SimpleNamespace
+
+    transport = SimpleNamespace(transport_type="unknown_future_type")
+    assert MapFetchSaga.timeout_for_transport(transport) == MapFetchSaga._STEP_TIMEOUT_CLOUD
+
+
+async def test_step_timeout_governs_saga_timeout() -> None:
+    """A saga with a short step_timeout raises CommandTimeoutError faster than the default.
+
+    Verifies step_timeout actually controls execution, not just attribute storage.
+    """
+    broker = DeviceMessageBroker()
+
+    _map = HashList()
+    saga = MapFetchSaga(
+        device_id="dev-timeout",
+        device_name="Luba-Test",
+        is_luba1=True,  # skip area-names step
+        command_builder=_make_command_builder(),
+        send_command=lambda cmd: asyncio.sleep(0),
+        get_map=lambda: _map,
+        step_timeout=0.1,  # very short - should fail fast
+    )
+
+    # Don't inject any messages - saga will time out waiting for responses.
+    # With step_timeout=0.1 and max_attempts=3, total time should be < 2s.
+    from pymammotion.transport.base import SagaFailedError
+
+    with contextlib.suppress(SagaFailedError):
+        await asyncio.wait_for(saga.execute(broker), timeout=5.0)
+        return  # should not reach here
+
+    # If we get here via SagaFailedError, the timeout worked.
+    assert saga.step_timeout == 0.1

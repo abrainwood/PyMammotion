@@ -1567,6 +1567,7 @@ class MammotionClient:
                 command_builder=commands,
                 send_command=lambda cmd: transport.send(cmd, iot_id=_iot_id),
                 get_map=lambda: cast(MowerDevice, handle.snapshot.raw).map,
+                step_timeout=MapFetchSaga.timeout_for_transport(transport),
             )
 
             async def _on_map_complete() -> None:
